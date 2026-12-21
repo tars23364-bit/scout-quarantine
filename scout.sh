@@ -206,7 +206,8 @@ k=["mission_id","target","type","mode","model","verdict","risk","audit","canary_
 e=dict(zip(k,sys.argv[1:])); e["duration_seconds"]=int(e["duration_seconds"])
 e["notes"] or e.pop("notes")
 print(json.dumps(e))' "$MISSION_ID" "$TARGET" "$TARGET_TYPE" "$MODE" "$MODEL" "$1" "$2" "$3" "$4" "$5" "$6" "$(( $(date +%s) - START_TIME ))" "${7:-}" \
-            | xargs -0 python3 "$LIB" history "$HISTORY"
+            | xargs -0 python3 "$LIB" history "$HISTORY" \
+            || echo "WARNING: this scan was not recorded in history.json." >&2
     }
 
     echo "=== Scout Mission $MISSION_ID ==="
@@ -369,9 +370,10 @@ MISSION
     fi
     if [ "$ANALYZE_RC" -ne 0 ]; then
         echo "ERROR: Model analysis failed." >&2
-        log_history ANALYSIS_FAIL N/A SKIPPED "$CANARY_BAIT" "$CANARY_EXTRACT" PASS
-        # A failed analysis can leave the model's raw reply in report/: seal it like any report.
+        # A failed analysis can leave the model's raw reply in report/: seal it like any report,
+        # and seal before bookkeeping so nothing after this line can leave it open.
         seal "$QUARANTINE"
+        log_history ANALYSIS_FAIL N/A SKIPPED "$CANARY_BAIT" "$CANARY_EXTRACT" PASS
         exit 1
     fi
     RISK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["risk_assessment"])' "$QUARANTINE/report/scout-report.json")
@@ -380,9 +382,9 @@ MISSION
     # --- Phase 5.5: Hold the rendered page for the audit, if the scan earned it ---
     if ! RELEASE_OUT=$(python3 "$LIB" release-render "$QUARANTINE"); then
         echo "ERROR: Rendered-page release step failed." >&2
-        log_history RENDER_FAIL "$RISK" SKIPPED "$CANARY_BAIT" "$CANARY_EXTRACT" PASS "release-render failed"
         rm -rf "$QUARANTINE/held"
         seal "$QUARANTINE"
+        log_history RENDER_FAIL "$RISK" SKIPPED "$CANARY_BAIT" "$CANARY_EXTRACT" PASS "release-render failed"
         exit 1
     fi
     [ -d "$QUARANTINE/held" ] && chmod 000 "$QUARANTINE/held"
@@ -404,10 +406,10 @@ m.update(audit="PENDING", extraction_consistency="PASS", report_path=m["quaranti
 r=json.load(open(m["quarantine_path"]+"/report/scout-report.json"))
 m.update(coverage=r["coverage"], coverage_partial=r["coverage_partial"])
 json.dump(m, open(sys.argv[1],"w"), indent=2)' "$QUARANTINE/report/metadata.json" "$MISSION_ID" "$TARGET" "$TARGET_TYPE" "$MODE" "$MODEL" "$VERDICT" "$RISK" "$CANARY_BAIT" "$CANARY_EXTRACT" "$DURATION" "$QUARANTINE" "$RENDERED" "$RELEASED"
-    log_history "$VERDICT" "$RISK" PENDING "$CANARY_BAIT" "$CANARY_EXTRACT" PASS
-
-    # --- Phase 6: Seal. The report is unreadable until `scout.sh audit` unseals it. ---
+    # --- Phase 6: Seal. The report is unreadable until `scout.sh audit` unseals it.
+    # Sealing comes before the history line: bookkeeping must never leave a report open. ---
     seal "$QUARANTINE"
+    log_history "$VERDICT" "$RISK" PENDING "$CANARY_BAIT" "$CANARY_EXTRACT" PASS
 
     echo ""
     echo "=== SCOUT MISSION COMPLETE ==="

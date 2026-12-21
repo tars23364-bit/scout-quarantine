@@ -19,6 +19,7 @@ Env: OLLAMA_HOST (default http://127.0.0.1:11434), SCOUT_HOME (history.json live
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -28,7 +29,26 @@ import sys
 import tempfile
 import urllib.request
 from datetime import datetime, timezone
+from contextlib import contextmanager
 from pathlib import Path
+
+
+@contextmanager
+def file_lock(path):
+    """Hold an exclusive lock on `path` (created if absent); blocks until it is free."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def model_lock_path() -> str:
+    # One model stage at a time: two large-context requests at once can exhaust GPU memory
+    # and kill the runner, which fails both scans.
+    return str(Path(os.environ.get("SCOUT_HOME") or tempfile.gettempdir()) / "model.lock")
 
 OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
 if not OLLAMA.startswith("http"):
@@ -363,7 +383,7 @@ def cmd_analyze(zone: str, model: str, prompt_path: str) -> None:
         payload["think"] = False
     req = urllib.request.Request(OLLAMA, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=900) as resp:
+    with file_lock(model_lock_path()), urllib.request.urlopen(req, timeout=900) as resp:
         out = json.load(resp)
     raw = out["message"]["content"]
     (z / "report").mkdir(exist_ok=True)
@@ -438,11 +458,25 @@ def cmd_release_render(zone: str) -> None:
 
 def cmd_history(path: str, entry_json: str) -> None:
     p = Path(path)
-    h = json.loads(p.read_text()) if p.exists() else []
     entry = json.loads(entry_json)
     entry.setdefault("timestamp", now())
-    h.append(entry)
-    p.write_text(json.dumps(h, indent=2))
+    with file_lock(str(p) + ".lock"):
+        h = []
+        if p.exists():
+            try:
+                h = json.loads(p.read_text())
+                if not isinstance(h, list):
+                    raise ValueError("history is not a list")
+            except ValueError as e:
+                aside = p.with_name(p.name + ".unreadable-" + now().replace(":", ""))
+                p.replace(aside)
+                print(f"WARNING: history file was unreadable ({e}); set aside as {aside.name}, "
+                      "starting a new one", file=sys.stderr)
+                h = []
+        h.append(entry)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(h, indent=2))
+        os.replace(tmp, p)
 
 
 def cmd_record_audit(zone: str, result: str, note: str = "", auditor: str = "manual") -> None:
@@ -544,7 +578,7 @@ def _audit_ollama(meta: dict, zone: Path, audit_model: str) -> tuple[str, str, s
     try:
         req = urllib.request.Request(OLLAMA, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=900) as resp:
+        with file_lock(model_lock_path()), urllib.request.urlopen(req, timeout=900) as resp:
             out = json.load(resp)
         r = json.loads(out["message"]["content"])
         return r["audit_result"], r["confidence"], r.get("concerns", "None") or "None"
