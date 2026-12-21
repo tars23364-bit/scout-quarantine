@@ -29,6 +29,7 @@ case "$TYPE" in
         cd /tmp/clone
         git config core.hooksPath /dev/null
         git checkout HEAD -- . 2>&1
+        echo "SCOUT_COMMIT=$(git rev-parse HEAD)"
         cp -r /tmp/clone/. /target/
         rm -rf /tmp/clone
         ;;
@@ -105,6 +106,7 @@ print((u['packagetype'] + ' ' + u['url']) if u else '')
         cd /tmp/clone
         git config core.hooksPath /dev/null
         git checkout HEAD -- . 2>&1
+        echo "SCOUT_COMMIT=$(git rev-parse HEAD)"
         cp -r /tmp/clone/. /target/
         rm -rf /tmp/clone
         ;;

@@ -201,10 +201,12 @@ cmd_scan() {
     START_TIME=$(date +%s)
 
     log_history() {  # $1 verdict, $2 risk, $3 audit, $4 bait, $5 extract, $6 consistency, $7 note
-        python3 -c 'import json,sys
+        python3 -c 'import json,os,sys
 k=["mission_id","target","type","mode","model","verdict","risk","audit","canary_bait","canary_extraction","extraction_consistency","duration_seconds","notes"]
 e=dict(zip(k,sys.argv[1:])); e["duration_seconds"]=int(e["duration_seconds"])
 e["notes"] or e.pop("notes")
+c=os.environ.get("SCOUT_SCANNED_COMMIT")
+if c: e["commit"]=c
 print(json.dumps(e))' "$MISSION_ID" "$TARGET" "$TARGET_TYPE" "$MODE" "$MODEL" "$1" "$2" "$3" "$4" "$5" "$6" "$(( $(date +%s) - START_TIME ))" "${7:-}" \
             | xargs -0 python3 "$LIB" history "$HISTORY" \
             || echo "WARNING: this scan was not recorded in history.json." >&2
@@ -236,7 +238,9 @@ MISSION
 
     # --- Phase 2: Fetch (the only phase with network) ---
     echo "[Phase 2] Fetching target..."
-    if ! docker run --rm \
+    FETCH_LOG="$QUARANTINE/fetch.log"
+    FETCH_RC=0
+    docker run --rm \
         --name "scout-fetch-$MISSION_ID" \
         --cap-drop=ALL --read-only \
         --tmpfs /tmp:rw,noexec,size=1g \
@@ -244,7 +248,9 @@ MISSION
         --user scout --label scout.quarantine=true \
         -v "$QUARANTINE/target:/target:rw" \
         -v "$QUARANTINE/mission.md:/mission.md:ro" \
-        scout/fetch:latest 2>&1; then
+        scout/fetch:latest > "$FETCH_LOG" 2>&1 || FETCH_RC=$?
+    cat "$FETCH_LOG"
+    if [ "$FETCH_RC" -ne 0 ]; then
         echo "ERROR: Fetch phase failed." >&2
         log_history FETCH_FAIL N/A SKIPPED N/A N/A N/A
         exit 1
@@ -253,6 +259,16 @@ MISSION
         echo "ERROR: Fetch produced no content." >&2
         log_history FETCH_FAIL N/A SKIPPED N/A N/A N/A "empty target"
         exit 1
+    fi
+    # The fetch container reports the commit it checked out. The log also carries the remote's
+    # own output, so only a whole line of exactly this shape counts, and only if there is one.
+    SCANNED_COMMIT=$(grep -xE 'SCOUT_COMMIT=[0-9a-f]{40}' "$FETCH_LOG" | cut -d= -f2 || true)
+    [ "$(printf '%s' "$SCANNED_COMMIT" | grep -c . || true)" = "1" ] || SCANNED_COMMIT=""
+    export SCOUT_SCANNED_COMMIT="$SCANNED_COMMIT"
+    if [ -n "$SCANNED_COMMIT" ]; then
+        echo "Commit scanned: $SCANNED_COMMIT"
+    elif [ "$TARGET_TYPE" = "git-repo" ]; then
+        echo "Commit scanned: not reported (an older scout/fetch image; rebuild: docker build -f docker/Dockerfile.fetch -t scout/fetch:latest docker/)"
     fi
     echo "[Phase 2] Fetch complete."
 
@@ -398,9 +414,11 @@ MISSION
     fi
 
     DURATION=$(( $(date +%s) - START_TIME ))
-    python3 -c 'import json,sys
+    python3 -c 'import json,os,sys
 k=["mission_id","target","type","mode","model","verdict","risk","canary_bait","canary_extraction","duration_seconds","quarantine_path","rendered","rendered_page_released"]
 m=dict(zip(k,sys.argv[2:])); m["duration_seconds"]=int(m["duration_seconds"])
+c=os.environ.get("SCOUT_SCANNED_COMMIT")
+if c: m["commit"]=c
 m["rendered"]=m["rendered"]=="true"; m["rendered_page_released"]=m["rendered_page_released"]=="true"
 m.update(audit="PENDING", extraction_consistency="PASS", report_path=m["quarantine_path"]+"/report/scout-report.md")
 r=json.load(open(m["quarantine_path"]+"/report/scout-report.json"))
